@@ -83,6 +83,12 @@ Rules found in Chitubox Pro's file, all reproduced exactly:
   ridges end at 5.75 mm, so the last layer runs 5.70–5.80; sliced at its middle (5.75, the
   top face), it's blank. Chitubox keeps that blank layer, and so do we by default
   (`drop_blank_last_layer` leaves it out).
+- Chitubox Pro takes the bottom layers (count, layer height, exposure, rests) and the
+  header's settings from the project's default profile, not from the first range's. With
+  the default set to the last range's profile, editing that range's rest changed the bottom
+  layers too, and one 50 µm bottom layer shifted every layer above it by 0.05 mm. We take
+  them from `RangeProfile::bottom` and the first range, which is Chitubox with the default
+  set to the first range's profile.
 - Bottom and transition layers are only in the first range. Layers 0–4 use the bottom
   motion (lift 0.05 mm at 45 + 4.0 mm at 240 mm/min); everything after uses the normal
   motion (0.05 at 60 + 4.5 at 240; retract 240, then 2 mm at 60).
