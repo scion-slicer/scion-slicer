@@ -56,18 +56,12 @@ fn main() -> Result<(), String> {
             settings,
         };
     let ranges = match half.as_str() {
-        // 0-5.20 at 100 µm, the parting face 5.20-5.25 at 50 µm, the keying pins above it.
+        // 0-5.20 at 100 µm, the parting face 5.20-5.25 at 50 µm, the keying pins above it
+        // (all with the 10 s rest, as John set in Chitubox Pro).
         "bottom" => vec![
             range(Some(5.2), 0.1, thick),
             range(Some(5.25), 0.05, thin),
-            range(
-                None,
-                0.1,
-                LayerSettings {
-                    rest_after_retract_s: 5.0,
-                    ..thick
-                },
-            ),
+            range(None, 0.1, thick),
         ],
         // 0-4.00 plate, 4.00-5.70 ridges at 100 µm, 5.70-5.75 the ridge tips at 50 µm.
         "top" => vec![

@@ -76,7 +76,9 @@ Rules found in Chitubox Pro's file, all reproduced exactly:
   heights above that: 4.00, then 4.10 at 0.1 mm.
 - **z = n × h in 32-bit floats**, where n counts layer heights h from the plate. The
   second 0.1 mm layer is 42 × 0.1 = 4.2000003. This matches all 213 z values in both
-  Chitubox files.
+  Chitubox files. n can be fractional: in Chitubox Pro's three-range mold bottom, a 0.1 mm
+  range starts at 5.25 (after one 0.05 mm layer), and its layers are (52.5 + k) × 0.1, so
+  5.4500003 and 8.150001, matching all 30.
 - The last range takes as many layers as reach the part's top, rounded up. The mold's
   ridges end at 5.75 mm, so the last layer runs 5.70–5.80; sliced at its middle (5.75, the
   top face), it's blank. Chitubox keeps that blank layer, and so do we by default

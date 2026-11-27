@@ -112,15 +112,13 @@ pub fn plan(height_mm: f64, p: &RangeProfile) -> Result<Vec<PlannedLayer>, Strin
         } else {
             span.round().max(1.0)
         } as u32;
-        let units = start / h;
-        let on_grid = (units - units.round()).abs() < 1e-6;
+        // How many of this range's layer heights the start is from the plate, snapped to
+        // clear f64 noise; it's fractional when the start is off this range's grid (5.25 at
+        // 0.1 mm is 52.5), and Chitubox still writes n × h: 53.5 × 0.1 = 5.35.
+        let units = (start / h * 1e6).round() / 1e6;
         for k in 0..count {
             let index = out.len() as u32;
-            let z_mm = if on_grid {
-                ((units.round() + (k + 1) as f64) * (h as f32) as f64) as f32
-            } else {
-                (start + (k + 1) as f64 * h) as f32
-            };
+            let z_mm = ((units + (k + 1) as f64) * (h as f32) as f64) as f32;
             let settings = if r == 0 && index < p.bottom_layers {
                 p.bottom
             } else if r == 0 && index < p.bottom_layers + p.transition_layers {
@@ -447,6 +445,41 @@ mod tests {
         assert_eq!(layers[97].sample_z_mm, 5.75);
         assert_eq!(layers[80].settings.exposure_s, 5.0);
         assert_eq!(layers[79].settings.exposure_s, 3.1);
+    }
+
+    /// Chitubox Pro's three-range mold bottom: 0.1 mm to 5.20, one 0.05 mm layer, then
+    /// 0.1 mm from 5.25, off the 0.1 mm grid. Its z values are (52.5 + k) × 0.1 in floats.
+    #[test]
+    fn off_grid_range_matches_chitubox() {
+        let mut p = mold_top_profile();
+        p.transition_layers = 0;
+        p.ranges = vec![
+            HeightRange {
+                up_to_mm: Some(5.2),
+                layer_height_mm: 0.1,
+                settings: settings(5.0),
+            },
+            HeightRange {
+                up_to_mm: Some(5.25),
+                layer_height_mm: 0.05,
+                settings: settings(3.1),
+            },
+            HeightRange {
+                up_to_mm: None,
+                layer_height_mm: 0.1,
+                settings: settings(5.0),
+            },
+        ];
+        let layers = plan(8.25, &p).unwrap();
+        assert_eq!(layers.len(), 83);
+        let z = |i: usize| layers[i].z_mm.to_bits();
+        assert_eq!(z(51), 5.200_000_3_f32.to_bits());
+        assert_eq!(z(52), 5.25_f32.to_bits());
+        assert_eq!(z(53), 5.35_f32.to_bits());
+        assert_eq!(z(54), 5.450_000_3_f32.to_bits());
+        assert_eq!(z(59), 5.950_000_3_f32.to_bits());
+        assert_eq!(z(81), 8.150_001_f32.to_bits());
+        assert_eq!(z(82), 8.25_f32.to_bits());
     }
 
     #[test]
