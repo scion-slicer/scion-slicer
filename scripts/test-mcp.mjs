@@ -13,6 +13,9 @@
 // - check_print finds the resin trap;
 // - the update note appears on the first tool result only, with the right command;
 // - about reports the update;
+// - list_printers, list_resins and slice work, and slice writes a V3.0 .goo file;
+// - slice_ctb writes a CTB v5 file by height ranges, its layers match the STL, and it
+//   refuses settings without an exposure;
 // - the launcher asks the registry once a day, not once per session;
 // - run from the plugin (SCION_SLICER_PLUGIN_VERSION set), the note is about the plugin;
 // - SCION_SLICER_NO_UPDATE_CHECK=1 turns all of it off.
@@ -177,7 +180,9 @@ async function main() {
     check(init.serverInfo.name === 'scion-slicer', `server calls itself ${init.serverInfo.name}`);
     check(init.serverInfo.version === VERSION, `server is ${init.serverInfo.version}, package is ${VERSION}`);
     const tools = (await s.request('tools/list', {})).tools.map((t) => t.name);
-    check(tools.includes('check_print') && tools.includes('about'), `tools: ${tools}`);
+    for (const t of ['check_print', 'about', 'list_printers', 'list_resins', 'slice', 'slice_ctb']) {
+      check(tools.includes(t), `no ${t} tool: ${tools}`);
+    }
 
     await waitFor(() => existsSync(join(cache, 'update-check.json')), 10_000, 'the update check');
     const first = await s.callTool('check_print', { stl_path: stl });
@@ -193,6 +198,48 @@ async function main() {
     check(second.content.length === 1, 'update note repeated on the second tool result');
     const about = JSON.parse((await s.callTool('about')).content[0].text);
     check(about.update_available === true && about.latest_known === FAKE_LATEST, `about: ${JSON.stringify(about)}`);
+
+    const printers = JSON.parse((await s.callTool('list_printers')).content[0].text);
+    check(printers.printers.length > 0, `list_printers: ${JSON.stringify(printers)}`);
+    const resins = JSON.parse((await s.callTool('list_resins')).content[0].text);
+    check(resins.resins.length > 0, `list_resins: ${JSON.stringify(resins).slice(0, 500)}`);
+    const goo = join(tmp, 'trap.goo');
+    const sliced = await s.callTool('slice', { stl_path: stl, output_path: goo, resin: resins.resins[0].name });
+    check(!sliced.isError, `slice failed: ${JSON.stringify(sliced.content)}`);
+    const sliceReport = JSON.parse(sliced.content[0].text);
+    check(sliceReport.layers === 120 && sliceReport.print_time_s > 0, `slice: ${sliced.content[0].text}`);
+    check(readFileSync(goo).subarray(0, 4).toString() === 'V3.0', 'the .goo file does not start with V3.0');
+    const refused = await s.callTool('slice', { stl_path: stl, output_path: goo });
+    check(refused.isError, 'slice replaced an existing file without overwrite');
+
+    const ctb = join(tmp, 'trap.ctb');
+    const ctbResult = await s.callTool('slice_ctb', {
+      stl_path: stl,
+      output_path: ctb,
+      settings: { exposure_s: 3, wait_before_cure_s: 2, wait_before_release_s: 1, wait_after_release_s: 1.5 },
+      bottom_layers: 5,
+      bottom: { exposure_s: 20, lift_speed_mm_min: 45 },
+      ranges: [
+        { up_to_mm: 3, layer_height_mm: 0.05 },
+        { layer_height_mm: 0.1, settings: { exposure_s: 4, wait_before_cure_s: 5 } },
+      ],
+      resin: { name: 'Test resin', density_g_ml: 1.1 },
+    });
+    check(!ctbResult.isError, `slice_ctb failed: ${JSON.stringify(ctbResult.content)}`);
+    const ctbReport = JSON.parse(ctbResult.content[0].text);
+    check(ctbReport.layers === 90 && ctbReport.per_layer_settings, `slice_ctb: ${ctbResult.content[0].text}`);
+    const runs = ctbReport.runs.map((r) => [r.first_layer, r.last_layer, r.settings.exposure_s, r.settings.wait_before_cure_s]);
+    check(
+      JSON.stringify(runs) === JSON.stringify([[0, 4, 20, 2], [5, 59, 3, 2], [60, 89, 4, 5]]),
+      `slice_ctb runs: ${JSON.stringify(runs)}`,
+    );
+    check(
+      ctbReport.area_mismatches.length === 0 && ctbReport.max_area_difference < 0.02,
+      `slice_ctb area check: ${JSON.stringify(ctbReport.area_mismatches)} ${ctbReport.max_area_difference}`,
+    );
+    check(readFileSync(ctb).readUInt32LE(0) === 0x12fd0107, 'the .ctb file is not an encrypted CTB');
+    const noExposure = await s.callTool('slice_ctb', { stl_path: stl, output_path: join(tmp, 'x.ctb'), settings: {} });
+    check(noExposure.isError, 'slice_ctb accepted settings without an exposure');
     await s.close();
     check(registry.hits.length === 1, `registry asked ${registry.hits.length} times`);
 
@@ -225,7 +272,8 @@ async function main() {
 
     console.log(
       `MCP session test passed: scion-slicer ${VERSION} on ${process.platform}-${process.arch}, ` +
-        `${report.layers} layers, ${report.findings.length} findings, one resin trap.`,
+        `${report.layers} layers, ${report.findings.length} findings, one resin trap; ` +
+        `sliced with ${sliceReport.resin} into ${sliceReport.layers} layers.`,
     );
   } finally {
     registry.close();
