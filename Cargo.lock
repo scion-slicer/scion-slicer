@@ -1300,6 +1300,7 @@ dependencies = [
  "rmcp",
  "schemars",
  "scion-slicer-core",
+ "scion-slicer-ctb",
  "scion-slicer-goo",
  "serde",
  "serde_json",

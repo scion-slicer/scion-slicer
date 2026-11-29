@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 scion-slicer-core.workspace = true
+scion-slicer-ctb.workspace = true
 scion-slicer-goo.workspace = true
 serde.workspace = true
 serde_json.workspace = true

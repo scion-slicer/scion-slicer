@@ -12,6 +12,7 @@ Scion Slicer exposes resin printing tools over the [Model Context Protocol](http
 | `list_printers` | The printers it can slice for: ELEGOO SatelLite's when it's installed, otherwise the built-in ones. |
 | `list_resins` | A printer's resin profiles, with their layer height, exposures, layer counts and waits. |
 | `slice` | Slices a binary STL into a print file (`.goo` for ELEGOO printers), with optional rotation, position and bottom-layer (elephant's foot) compensation. Reports the layer count, print time, volume and weight. |
+| `slice_ctb` | Slices a binary STL into an encrypted `.ctb` file (v5) with the settings you give, written as given: exposure, light power, the three waits and the two-stage lift and retract, for the bottom and normal layers. Optionally by height ranges, each with its own layer height and settings. Reports the runs of layers that share settings and checks every layer's lit area against the STL's cross-section. |
 | `about` | The running version, the latest version on npm, and how to update. |
 
 ### Print files

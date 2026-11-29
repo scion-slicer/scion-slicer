@@ -325,6 +325,249 @@ pub fn slice_ranges_to_ctb(
     Ok((bytes, report))
 }
 
+/// What to slice by height and how: what an agent asks for.
+#[derive(Debug, Clone)]
+pub struct RangeSliceRequest {
+    pub stl_path: std::path::PathBuf,
+    /// Default: the STL's path with a `.ctb` extension.
+    pub output_path: Option<std::path::PathBuf>,
+    /// Printer name or part of it. Default: the first printer.
+    pub printer: Option<String>,
+    pub profile: RangeProfile,
+    pub options: SliceOptions,
+    /// Replace an existing output file.
+    pub overwrite: bool,
+}
+
+/// A layer's settings, named for what the printer does.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SettingsReport {
+    pub exposure_s: f64,
+    pub light_pwm: u8,
+    /// After the plate comes back down, before the light.
+    pub wait_before_cure_s: f64,
+    /// After the exposure, before the lift.
+    pub wait_before_release_s: f64,
+    /// At the top of the lift.
+    pub wait_after_release_s: f64,
+    pub lift_mm: f64,
+    pub lift_speed_mm_min: f64,
+    pub lift2_mm: f64,
+    pub lift2_speed_mm_min: f64,
+    pub retract_speed_mm_min: f64,
+    pub retract2_mm: f64,
+    pub retract2_speed_mm_min: f64,
+}
+
+impl From<ctb::LayerSettings> for SettingsReport {
+    fn from(s: ctb::LayerSettings) -> Self {
+        let m = s.motion;
+        Self {
+            exposure_s: tidy(s.exposure_s),
+            light_pwm: s.pwm,
+            wait_before_cure_s: tidy(s.rest_after_retract_s),
+            wait_before_release_s: tidy(s.rest_before_lift_s),
+            wait_after_release_s: tidy(s.rest_after_lift_s),
+            lift_mm: tidy(m.lift_mm),
+            lift_speed_mm_min: tidy(m.lift_speed_mm_min),
+            lift2_mm: tidy(m.lift2_mm),
+            lift2_speed_mm_min: tidy(m.lift2_speed_mm_min),
+            retract_speed_mm_min: tidy(m.retract_speed_mm_min),
+            retract2_mm: tidy(m.retract2_mm),
+            retract2_speed_mm_min: tidy(m.retract2_speed_mm_min),
+        }
+    }
+}
+
+/// A 32-bit float as the shortest decimal that reads back as it (0.05, not
+/// 0.05000000074505806), so reports show what the file holds.
+fn tidy(x: f32) -> f64 {
+    x.to_string().parse().unwrap_or(x as f64)
+}
+
+/// `x` rounded to two decimals.
+fn cents(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// Consecutive layers with the same layer height and settings.
+#[derive(Debug, Clone, Serialize)]
+pub struct LayerRun {
+    pub first_layer: u32,
+    pub last_layer: u32,
+    pub layers: u32,
+    /// The run's first and last layer tops, as written to the file.
+    pub z_first_mm: f64,
+    pub z_last_mm: f64,
+    pub layer_height_mm: f64,
+    pub range: usize,
+    pub settings: SettingsReport,
+}
+
+/// One layer's lit area against the STL's own cross-section where it was sliced.
+#[derive(Debug, Clone, Serialize)]
+pub struct LayerArea {
+    pub layer: u32,
+    pub z_mm: f64,
+    pub sliced_at_mm: f64,
+    pub lit_mm2: f64,
+    pub stl_mm2: f64,
+}
+
+/// What came out of a slice by height.
+#[derive(Debug, Clone, Serialize)]
+pub struct RangeSliceSummary {
+    pub output_path: String,
+    pub printer: String,
+    pub layers: u32,
+    pub per_layer_settings: bool,
+    pub print_time_s: u32,
+    pub print_time: String,
+    pub volume_ml: f64,
+    pub weight_g: f64,
+    pub runs: Vec<LayerRun>,
+    /// Layers whose lit area differs from the STL's cross-section by more than 2% (and
+    /// 0.5 mm²), usually ones sliced exactly where a horizontal face lies.
+    pub area_mismatches: Vec<LayerArea>,
+    /// The largest difference between a layer's lit area and the STL's cross-section, as
+    /// a fraction of the cross-section, over layers with at least 1 mm² of either.
+    pub max_area_difference: f64,
+    pub area: Vec<LayerArea>,
+    pub elapsed_ms: f64,
+    pub notes: Vec<String>,
+}
+
+/// Slice an STL by height ranges into an encrypted CTB file, with a printer from
+/// `catalog`, and check every layer's lit area against the STL.
+pub fn slice_ranges_stl(
+    request: &RangeSliceRequest,
+    catalog: &crate::profiles::Catalog,
+) -> Result<RangeSliceSummary, String> {
+    let start = std::time::Instant::now();
+    let printer = catalog.printer(request.printer.as_deref())?;
+    let out = request
+        .output_path
+        .clone()
+        .unwrap_or_else(|| request.stl_path.with_extension("ctb"));
+    if out.exists() && !request.overwrite {
+        return Err(format!(
+            "{} already exists; pass overwrite to replace it",
+            out.display()
+        ));
+    }
+    let mesh = crate::stl::load(&request.stl_path)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (bytes, report) = slice_ranges_to_ctb(
+        &mesh,
+        &printer.machine,
+        &request.profile,
+        &request.options,
+        now,
+    )?;
+    std::fs::write(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+
+    let pitch = pixel_pitch(&printer.machine);
+    let area: Vec<LayerArea> = report
+        .layers
+        .par_iter()
+        .zip(report.lit_pixels.par_iter())
+        .map(|(l, &lit)| LayerArea {
+            layer: l.index,
+            z_mm: tidy(l.z_mm),
+            sliced_at_mm: (l.sample_z_mm * 1e6).round() / 1e6,
+            lit_mm2: lit as f64 * pitch[0] * pitch[1],
+            stl_mm2: mesh.section_area_mm2(mesh.bbox_min[2] + l.sample_z_mm),
+        })
+        .collect();
+    let differs = |a: &LayerArea| (a.lit_mm2 - a.stl_mm2).abs();
+    let max_area_difference = area
+        .iter()
+        .filter(|a| a.stl_mm2.max(a.lit_mm2) >= 1.0)
+        .map(|a| differs(a) / a.stl_mm2.max(1e-9))
+        .fold(0.0, f64::max);
+    let area_mismatches: Vec<LayerArea> = area
+        .iter()
+        .filter(|a| differs(a) > 0.5 && differs(a) > 0.02 * a.stl_mm2)
+        .cloned()
+        .collect();
+    let rounded = |v: Vec<LayerArea>| -> Vec<LayerArea> {
+        v.into_iter()
+            .map(|a| LayerArea {
+                lit_mm2: cents(a.lit_mm2),
+                stl_mm2: cents(a.stl_mm2),
+                ..a
+            })
+            .collect()
+    };
+    let (area, area_mismatches) = (rounded(area), rounded(area_mismatches));
+    let max_area_difference = (max_area_difference * 1e6).round() / 1e6;
+
+    let mut runs: Vec<LayerRun> = Vec::new();
+    for l in &report.layers {
+        let settings = SettingsReport::from(l.settings);
+        match runs.last_mut() {
+            Some(r)
+                if r.settings == settings
+                    && r.layer_height_mm == l.layer_height_mm
+                    && r.range == l.range =>
+            {
+                r.last_layer = l.index;
+                r.layers += 1;
+                r.z_last_mm = tidy(l.z_mm);
+            }
+            _ => runs.push(LayerRun {
+                first_layer: l.index,
+                last_layer: l.index,
+                layers: 1,
+                z_first_mm: tidy(l.z_mm),
+                z_last_mm: tidy(l.z_mm),
+                layer_height_mm: l.layer_height_mm,
+                range: l.range,
+                settings,
+            }),
+        }
+    }
+
+    let mut notes = vec![
+        "Scion Slicer's CTB writer matches reference files for the ELEGOO Saturn 4 Ultra 16K in \
+         its tests, but its files are new: watch the first prints."
+            .to_string(),
+    ];
+    if !printer.machine.name.contains("Saturn 4 Ultra 16K") {
+        notes.push(format!(
+            "CTB files have only been checked for the Saturn 4 Ultra 16K, not the {}.",
+            printer.machine.name
+        ));
+    }
+    if !area_mismatches.is_empty() {
+        notes.push(format!(
+            "{} layer(s) differ from the STL's cross-section by more than 2%; a layer sliced \
+             exactly where a horizontal face lies can go either way.",
+            area_mismatches.len()
+        ));
+    }
+    let t = report.print_time_s;
+    Ok(RangeSliceSummary {
+        output_path: out.display().to_string(),
+        printer: printer.machine.name.clone(),
+        layers: report.layers.len() as u32,
+        per_layer_settings: report.layers.iter().any(|l| l.range > 0),
+        print_time_s: t,
+        print_time: format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60),
+        volume_ml: tidy(report.volume_ml),
+        weight_g: tidy(report.weight_g),
+        runs,
+        area_mismatches,
+        max_area_difference,
+        area,
+        elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        notes,
+    })
+}
+
 /// A 500 × 210 top view of where any layer is lit, for the file's preview.
 fn top_view(machine: &Machine, layers: &[&[u8]]) -> ctb::Preview {
     const W: usize = 500;

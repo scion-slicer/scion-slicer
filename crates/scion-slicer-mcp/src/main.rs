@@ -6,6 +6,8 @@
 //! - `list_printers`, `list_resins`: the printers and resin profiles to slice with,
 //!   ELEGOO SatelLite's when it's installed.
 //! - `slice`: slice a binary STL into a printer file (`.goo`).
+//! - `slice_ctb`: slice a binary STL into an encrypted `.ctb` file with explicit settings,
+//!   optionally by height ranges with their own layer heights and settings.
 //! - `about`: the running version, whether a newer one exists, and how to update.
 //!
 //! When the npm launcher has seen a newer version on npm (see `update.rs`), the server
@@ -31,17 +33,20 @@ use serde::Deserialize;
 
 use scion_slicer_core::checks::ChecksConfig;
 use scion_slicer_core::profiles::Catalog;
+use scion_slicer_core::ranges::{slice_ranges_stl, HeightRange, RangeProfile, RangeSliceRequest};
 use scion_slicer_core::slice::{
     slice_stl, BottomCompensation, Placement, SliceOptions, SliceRequest,
 };
 use scion_slicer_core::{check_stl, DEFAULT_LAYER_HEIGHT_MM, DEFAULT_PX_MM};
+use scion_slicer_ctb::{LayerSettings, Motion, ResinInfo};
 use update::Client;
 
 const INSTRUCTIONS: &str = "Scion Slicer: resin 3D printing tools built on the DragonFruit \
     slicing engine. Use check_print on an STL in print orientation to find resin traps, suction \
     cups, peel problems and ledges before slicing. Use list_printers and list_resins to see the \
     printers and resin profiles, and slice to turn an STL into a file the printer reads (.goo for \
-    ELEGOO printers). If a tool result ends with a note that a newer Scion Slicer version is \
+    ELEGOO printers). Use slice_ctb for a .ctb file with explicit layer settings or height ranges \
+    with their own layer heights and settings. If a tool result ends with a note that a newer Scion Slicer version is \
     available, pass that note on to the user once.";
 
 /// How long after the client connects to look for the launcher's update result. The
@@ -94,6 +99,272 @@ struct SliceArgs {
     fade_compensation: Option<bool>,
     /// Replace the output file if it exists. Default false.
     overwrite: Option<bool>,
+}
+
+/// Layer settings for `slice_ctb`. Every field is optional: a range's settings fall back to
+/// `settings`, the bottom layers' to `settings` too, and the motion to the defaults below.
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+struct LayerArgs {
+    /// Exposure, in seconds.
+    exposure_s: Option<f32>,
+    /// Wait before cure: the rest after the plate comes back down, before the light comes
+    /// on, in seconds. Default 0.
+    wait_before_cure_s: Option<f32>,
+    /// Wait before release: the rest after the exposure, before the lift, in seconds.
+    /// Default 0.
+    wait_before_release_s: Option<f32>,
+    /// Wait after release: the rest at the top of the lift, in seconds. Default 0.
+    wait_after_release_s: Option<f32>,
+    /// Light power, 1-255. Default 255.
+    light_pwm: Option<u8>,
+    /// First (slow) lift stage, in mm. Default 0.05.
+    lift_mm: Option<f32>,
+    /// First lift stage's speed, in mm/min. Default 60.
+    lift_speed_mm_min: Option<f32>,
+    /// Second lift stage, in mm. Default 4.5.
+    lift2_mm: Option<f32>,
+    /// Second lift stage's speed, in mm/min. Default 240.
+    lift2_speed_mm_min: Option<f32>,
+    /// First (fast) retract stage's speed, in mm/min; it covers the total lift less
+    /// `retract2_mm`. Default 240.
+    retract_speed_mm_min: Option<f32>,
+    /// Last (slow) retract stage, in mm. Default 2.
+    retract2_mm: Option<f32>,
+    /// Last retract stage's speed, in mm/min. Default 60.
+    retract2_speed_mm_min: Option<f32>,
+}
+
+impl LayerArgs {
+    /// These settings over `base`.
+    fn over(&self, base: LayerSettings) -> LayerSettings {
+        let m = base.motion;
+        LayerSettings {
+            exposure_s: self.exposure_s.unwrap_or(base.exposure_s),
+            light_off_s: base.light_off_s,
+            rest_before_lift_s: self
+                .wait_before_release_s
+                .unwrap_or(base.rest_before_lift_s),
+            rest_after_lift_s: self.wait_after_release_s.unwrap_or(base.rest_after_lift_s),
+            rest_after_retract_s: self.wait_before_cure_s.unwrap_or(base.rest_after_retract_s),
+            pwm: self.light_pwm.unwrap_or(base.pwm),
+            motion: Motion {
+                lift_mm: self.lift_mm.unwrap_or(m.lift_mm),
+                lift_speed_mm_min: self.lift_speed_mm_min.unwrap_or(m.lift_speed_mm_min),
+                lift2_mm: self.lift2_mm.unwrap_or(m.lift2_mm),
+                lift2_speed_mm_min: self.lift2_speed_mm_min.unwrap_or(m.lift2_speed_mm_min),
+                retract_speed_mm_min: self.retract_speed_mm_min.unwrap_or(m.retract_speed_mm_min),
+                retract2_mm: self.retract2_mm.unwrap_or(m.retract2_mm),
+                retract2_speed_mm_min: self
+                    .retract2_speed_mm_min
+                    .unwrap_or(m.retract2_speed_mm_min),
+            },
+        }
+    }
+}
+
+/// One height range for `slice_ctb`.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+struct RangeArgs {
+    /// Where the range ends, in mm from the plate. Leave it out on the last range: it runs
+    /// to the top of the part.
+    up_to_mm: Option<f64>,
+    /// The range's layer height, in mm.
+    layer_height_mm: f64,
+    /// Settings for this range; anything left out comes from `settings`.
+    #[serde(default)]
+    settings: LayerArgs,
+}
+
+/// The resin, as written into the file. Only the density affects anything (the weight).
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+struct ResinArgs {
+    /// Resin name. Default "Resin".
+    name: Option<String>,
+    /// Resin type, e.g. "Standard". Default empty.
+    resin_type: Option<String>,
+    /// Profile name shown on the printer. Default: the resin name.
+    profile_name: Option<String>,
+    /// Density in g/ml. Default 1.1.
+    density_g_ml: Option<f32>,
+    /// Price per kg, for the cost estimate. Default 0.
+    price_per_kg: Option<f32>,
+}
+
+/// Arguments of `slice_ctb`.
+#[derive(Debug, Deserialize, JsonSchema)]
+struct SliceCtbArgs {
+    /// Absolute path to a binary STL, already in print orientation (lowest point is what
+    /// touches the build plate) and with any supports it needs.
+    stl_path: String,
+    /// Where to write the printer file. Default: next to the STL, with a .ctb extension.
+    output_path: Option<String>,
+    /// Printer name, or part of it (see list_printers). Default: the first printer.
+    printer: Option<String>,
+    /// The normal layers' settings; exposure_s is required here.
+    settings: LayerArgs,
+    /// Number of bottom layers, at the start of the first range. Default 5.
+    bottom_layers: Option<u32>,
+    /// The bottom layers' settings; anything left out comes from `settings`.
+    bottom: Option<LayerArgs>,
+    /// Number of transition layers after the bottom layers, stepping the exposure down
+    /// from the bottom exposure to the first range's. Default 0.
+    transition_layers: Option<u32>,
+    /// Layer height in mm when no ranges are given. Default 0.05.
+    layer_height_mm: Option<f64>,
+    /// Height ranges from the plate up, each with its own layer height and settings. A
+    /// range starts where the one below ends; use a thin range (one 0.05 mm layer, say) to
+    /// put a horizontal face exactly on a layer boundary. Default: one range to the top.
+    ranges: Option<Vec<RangeArgs>>,
+    /// The resin written into the file.
+    resin: Option<ResinArgs>,
+    /// Turn the part about the vertical axis by this many degrees first.
+    rotate_deg: Option<f64>,
+    /// Where the corner of the part's bounding box goes, in mm from the corner of the
+    /// screen: [x, y]. Default: centred.
+    position_mm: Option<[f64; 2]>,
+    /// Leave out the last layer when it comes out blank (a part ending exactly on a layer
+    /// boundary of a coarser range). Default false: it's written, blank.
+    drop_blank_last_layer: Option<bool>,
+    /// Include every layer's lit area and the STL's cross-section in the result (layers
+    /// that differ by more than 2% are always listed). Default false.
+    per_layer_area: Option<bool>,
+    /// Replace the output file if it exists. Default false.
+    overwrite: Option<bool>,
+}
+
+/// Motion and rests a CTB slice starts from: the Saturn 4 Ultra 16K's two-stage lift.
+const BASE_SETTINGS: LayerSettings = LayerSettings {
+    exposure_s: f32::NAN,
+    light_off_s: 0.0,
+    rest_before_lift_s: 0.0,
+    rest_after_lift_s: 0.0,
+    rest_after_retract_s: 0.0,
+    pwm: 255,
+    motion: Motion {
+        lift_mm: 0.05,
+        lift_speed_mm_min: 60.0,
+        lift2_mm: 4.5,
+        lift2_speed_mm_min: 240.0,
+        retract_speed_mm_min: 240.0,
+        retract2_mm: 2.0,
+        retract2_speed_mm_min: 60.0,
+    },
+};
+
+/// Checks a resolved layer's settings; `what` names it in the error.
+fn check_settings(s: &LayerSettings, what: &str) -> Result<(), String> {
+    if !(s.exposure_s.is_finite() && s.exposure_s > 0.0) {
+        return Err(format!("{what}: exposure_s must be set and above 0"));
+    }
+    let m = s.motion;
+    let waits = [
+        s.rest_before_lift_s,
+        s.rest_after_lift_s,
+        s.rest_after_retract_s,
+    ];
+    if waits.iter().any(|w| !w.is_finite() || *w < 0.0) {
+        return Err(format!("{what}: waits can't be negative"));
+    }
+    if s.pwm == 0 {
+        return Err(format!("{what}: light_pwm must be 1-255"));
+    }
+    let speeds = [
+        m.lift_speed_mm_min,
+        m.lift2_speed_mm_min,
+        m.retract_speed_mm_min,
+        m.retract2_speed_mm_min,
+    ];
+    if speeds.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return Err(format!("{what}: lift and retract speeds must be above 0"));
+    }
+    if m.lift_mm < 0.0 || m.lift2_mm < 0.0 || m.retract2_mm < 0.0 {
+        return Err(format!(
+            "{what}: lift and retract distances can't be negative"
+        ));
+    }
+    if m.retract2_mm > m.lift_mm + m.lift2_mm {
+        return Err(format!(
+            "{what}: retract2_mm ({}) is more than the total lift ({})",
+            m.retract2_mm,
+            m.lift_mm + m.lift2_mm
+        ));
+    }
+    Ok(())
+}
+
+impl SliceCtbArgs {
+    fn into_request(self) -> Result<(RangeSliceRequest, bool), String> {
+        let normal = self.settings.over(BASE_SETTINGS);
+        check_settings(&normal, "settings")?;
+        let bottom = self.bottom.unwrap_or_default().over(normal);
+        check_settings(&bottom, "bottom")?;
+        let ranges = match self.ranges {
+            Some(r) if r.is_empty() => {
+                return Err("ranges is empty; leave it out for one range".into())
+            }
+            Some(r) => r
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    let settings = r.settings.over(normal);
+                    check_settings(&settings, &format!("range {}", i + 1))?;
+                    if !(r.layer_height_mm.is_finite()
+                        && (0.005..=1.0).contains(&r.layer_height_mm))
+                    {
+                        return Err(format!(
+                            "range {}: layer_height_mm must be 0.005-1 mm",
+                            i + 1
+                        ));
+                    }
+                    Ok(HeightRange {
+                        up_to_mm: r.up_to_mm,
+                        layer_height_mm: r.layer_height_mm,
+                        settings,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            None => vec![HeightRange {
+                up_to_mm: None,
+                layer_height_mm: self.layer_height_mm.unwrap_or(0.05),
+                settings: normal,
+            }],
+        };
+        let resin = self.resin.unwrap_or_default();
+        let name = resin.name.unwrap_or_else(|| "Resin".into());
+        let profile = RangeProfile {
+            bottom_layers: self.bottom_layers.unwrap_or(5),
+            transition_layers: self.transition_layers.unwrap_or(0),
+            bottom,
+            ranges,
+            resin: ResinInfo {
+                resin_type: resin.resin_type.unwrap_or_default(),
+                profile_name: resin.profile_name.unwrap_or_else(|| name.clone()),
+                resin_name: name,
+                density_g_ml: resin.density_g_ml.unwrap_or(1.1),
+                price_per_kg: resin.price_per_kg.unwrap_or(0.0),
+                color: [255, 255, 255, 0],
+            },
+            anti_alias_level: 4,
+            drop_blank_last_layer: self.drop_blank_last_layer.unwrap_or(false),
+            coverage: None,
+        };
+        let request = RangeSliceRequest {
+            stl_path: PathBuf::from(&self.stl_path),
+            output_path: self.output_path.map(PathBuf::from),
+            printer: self.printer,
+            profile,
+            options: SliceOptions {
+                placement: match self.position_mm {
+                    Some([x_mm, y_mm]) => Placement::Corner { x_mm, y_mm },
+                    None => Placement::Centered,
+                },
+                rotate_z_deg: self.rotate_deg.unwrap_or(0.0),
+                bottom_compensation: None,
+            },
+            overwrite: self.overwrite.unwrap_or(false),
+        };
+        Ok((request, self.per_layer_area.unwrap_or(false)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +567,45 @@ impl ScionSlicer {
         let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
         Ok(self.with_update_notice(
             CallToolResult::success(vec![ContentBlock::text(json)]),
+            &peer,
+        ))
+    }
+
+    /// Slice a mesh into an encrypted CTB file with explicit settings.
+    #[tool(
+        name = "slice_ctb",
+        description = "Slice a binary STL into an encrypted .ctb file (v5) with explicit layer settings: \
+                       exposure, light power, the three waits (before cure, before release, after \
+                       release) and the two-stage lift and retract, for the bottom layers and the \
+                       normal layers. Optionally slice by height ranges, each with its own layer \
+                       height and settings; a thin range puts a horizontal face exactly on a layer \
+                       boundary (e.g. one 0.05 mm layer between 0.1 mm ranges). The values given are \
+                       written as they are, layer by layer; nothing is replaced for tilting vats. \
+                       Images are black and white. The part goes on the plate as it is oriented, \
+                       centred unless a position is given. Returns the file's path, layer count, print \
+                       time, resin volume, the runs of layers that share settings, and a check of \
+                       every layer's lit area against the STL's cross-section. Checked for the ELEGOO \
+                       Saturn 4 Ultra 16K. Run check_print first."
+    )]
+    async fn slice_ctb(
+        &self,
+        Parameters(args): Parameters<SliceCtbArgs>,
+        peer: Peer<RoleServer>,
+    ) -> Result<CallToolResult, String> {
+        let (request, per_layer_area) = args.into_request()?;
+        let summary =
+            tokio::task::spawn_blocking(move || slice_ranges_stl(&request, &Catalog::load()))
+                .await
+                .map_err(|e| format!("slicing stopped unexpectedly: {e}"))??;
+        let mut json = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
+        if !per_layer_area {
+            if let Some(o) = json.as_object_mut() {
+                o.remove("area");
+            }
+        }
+        let text = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
+        Ok(self.with_update_notice(
+            CallToolResult::success(vec![ContentBlock::text(text)]),
             &peer,
         ))
     }
